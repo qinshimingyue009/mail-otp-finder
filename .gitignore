@@ -1,0 +1,13 @@
+# 本机邮箱凭据，绝不能提交
+config.json
+config.json.*
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS
+.DS_Store
