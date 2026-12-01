@@ -3,6 +3,10 @@ config.json
 config.json.*
 *.log
 
+# 云端访问口令，绝不能提交
+otp.env
+otp.env.local
+
 # Python
 __pycache__/
 *.py[cod]

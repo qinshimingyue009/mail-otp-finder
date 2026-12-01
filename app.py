@@ -24,6 +24,8 @@
 import argparse
 import base64
 import email
+import hashlib
+import hmac
 import html as html_mod
 import imaplib
 import json
@@ -41,7 +43,47 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+CONFIG_PATH = os.environ.get("OTP_CONFIG") or os.path.join(BASE_DIR, "config.json")
+
+
+def _load_env_file():
+    """读取同目录 otp.env（KEY=VALUE，# 开头为注释），不覆盖已有环境变量。
+    放在文件里比写在启动命令里安全：不会进 shell 历史，也不会出现在 ps 的进程参数中。"""
+    path = os.path.join(BASE_DIR, "otp.env")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k and k not in os.environ:
+                    os.environ[k] = v
+    except Exception:
+        pass
+
+
+_load_env_file()
+
+# ---------------------------------------------------------------- 云端模式配置
+
+# 访问口令：留空 = 本机模式（不登录）；部署到公网必须设置
+ACCESS_PASS = (os.environ.get("OTP_PASS") or "").strip()
+SESSION_HOURS = int(os.environ.get("OTP_SESSION_HOURS") or "12")
+COOKIE_NAME = "otp_sess"
+# 会话签名密钥，不设则由口令派生（口令不变则已发会话不失效）
+ACCESS_SECRET = (os.environ.get("OTP_SECRET") or "").strip() or \
+    hashlib.sha256(("otp-finder|" + ACCESS_PASS).encode()).hexdigest()
+
+# 登录失败限流：同一 IP 10 分钟内最多 8 次
+LOGIN_MAX_FAIL = 8
+LOGIN_WINDOW = 600
+_login_fails = {}
+_login_lock = threading.Lock()
 
 # ---------------------------------------------------------------- 常量
 
@@ -661,23 +703,102 @@ def guess_server(address):
     return ("", 993)
 
 
+# ---------------------------------------------------------------- 访问口令
+
+def _sign(exp):
+    return hmac.new(ACCESS_SECRET.encode(), str(exp).encode(), hashlib.sha256).hexdigest()
+
+
+def make_session():
+    exp = int(time.time()) + SESSION_HOURS * 3600
+    return "%d.%s" % (exp, _sign(exp))
+
+
+def check_session(val):
+    try:
+        exp_s, sig = (val or "").split(".", 1)
+        exp = int(exp_s)
+    except Exception:
+        return False
+    if exp < int(time.time()):
+        return False
+    return hmac.compare_digest(sig, _sign(exp))
+
+
+LOGIN_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>验证码查询台 · 登录</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+    background:#f6f7f9;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",
+    "Helvetica Neue",Arial,sans-serif;color:#111827;padding:20px}
+  .box{width:100%;max-width:360px;background:#fff;border-radius:16px;padding:32px 28px;
+    box-shadow:0 1px 3px rgba(16,24,40,.06),0 12px 32px -12px rgba(16,24,40,.14)}
+  h1{font-size:19px;margin:0 0 6px;letter-spacing:-.3px}
+  p{font-size:13px;color:#9ca3af;margin:0 0 22px}
+  input{width:100%;padding:13px 14px;border:1px solid #d1d5db;border-radius:10px;
+    font-size:15px;font-family:inherit;outline:none}
+  input:focus{border-color:#0f766e;box-shadow:0 0 0 3px rgba(15,118,110,.12)}
+  button{width:100%;margin-top:14px;padding:13px;border:0;border-radius:10px;
+    background:#0f766e;color:#fff;font-size:15px;font-family:inherit;cursor:pointer}
+  button:disabled{opacity:.6;cursor:default}
+  .err{margin-top:14px;padding:11px 13px;border-radius:9px;background:#fef2f2;
+    color:#b91c1c;font-size:13px;border:1px solid #fecaca;display:none}
+</style></head>
+<body>
+<div class="box">
+  <h1>验证码查询台</h1>
+  <p>请输入访问口令</p>
+  <input type="password" id="pwd" placeholder="访问口令" autocomplete="current-password" autofocus>
+  <button id="btn" onclick="go()">进入</button>
+  <div class="err" id="err"></div>
+</div>
+<script>
+async function go(){
+  const pwd = document.getElementById('pwd').value;
+  const btn = document.getElementById('btn'), err = document.getElementById('err');
+  if (!pwd){ err.textContent = '请输入口令'; err.style.display = 'block'; return; }
+  btn.disabled = true; btn.textContent = '验证中…';
+  try{
+    const r = await fetch('/api/login', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify({password: pwd})});
+    const d = await r.json();
+    if (d.ok){ location.href = '/'; return; }
+    err.textContent = d.error || '口令不正确'; err.style.display = 'block';
+  }catch(e){ err.textContent = '网络错误，请重试'; err.style.display = 'block'; }
+  btn.disabled = false; btn.textContent = '进入';
+}
+document.getElementById('pwd').addEventListener('keydown', e => { if (e.key === 'Enter') go(); });
+</script>
+</body></html>"""
+
+
 # ---------------------------------------------------------------- HTTP 服务
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "MailOTPFinder/1.0"
     reader = None
     cfg = None
+    require_login = False
 
     def log_message(self, fmt, *args):
         pass  # 静音，避免刷屏
 
     # -- 工具
+    def _emit_cookies(self):
+        for c in getattr(self, "_pending_cookies", []):
+            self.send_header("Set-Cookie", c)
+        self._pending_cookies = []
+
     def _json(self, obj, status=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._emit_cookies()
         self.end_headers()
         self.wfile.write(body)
 
@@ -687,6 +808,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self._emit_cookies()
         self.end_headers()
         self.wfile.write(body)
 
@@ -698,9 +820,81 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    # -- 访问控制
+    def _cookie(self, name):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() == name:
+                    return v.strip()
+        return ""
+
+    def _is_https(self):
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https" or bool(getattr(self.server, "is_https", False))
+
+    def _authed(self):
+        if not self.require_login:
+            return True
+        return check_session(self._cookie(COOKIE_NAME))
+
+    def _set_session(self, value, max_age):
+        parts = ["%s=%s" % (COOKIE_NAME, value), "Path=/", "HttpOnly",
+                 "SameSite=Lax", "Max-Age=%d" % max_age]
+        if self._is_https():
+            parts.append("Secure")
+        if not hasattr(self, "_pending_cookies"):
+            self._pending_cookies = []
+        self._pending_cookies.append("; ".join(parts))
+
+    def _client_ip(self):
+        fwd = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        return fwd or self.client_address[0]
+
+    def _login_blocked(self):
+        ip = self._client_ip()
+        now = time.time()
+        with _login_lock:
+            rec = _login_fails.get(ip)
+            if not rec:
+                return LOGIN_MAX_FAIL
+            cnt, first = rec
+            if now - first > LOGIN_WINDOW:
+                _login_fails.pop(ip, None)
+                return LOGIN_MAX_FAIL
+            return max(0, LOGIN_MAX_FAIL - cnt)
+
+    def _note_fail(self):
+        ip = self._client_ip()
+        now = time.time()
+        with _login_lock:
+            cnt, first = _login_fails.get(ip, (0, now))
+            if now - first > LOGIN_WINDOW:
+                cnt, first = 0, now
+            _login_fails[ip] = (cnt + 1, first)
+
     # -- 路由
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        if path == "/login":
+            if self._authed():
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.end_headers()
+            else:
+                self._html(LOGIN_PAGE)
+            return
+        if not self._authed():
+            if path.startswith("/api/"):
+                self._json({"ok": False, "error": "未登录或登录已过期", "needLogin": True}, 401)
+            else:
+                self._html(LOGIN_PAGE)
+            return
         if path in ("/", "/index.html"):
             self._html(PAGE)
         elif path == "/api/status":
@@ -711,12 +905,40 @@ class Handler(BaseHTTPRequestHandler):
                 "host": cfg.get("host", ""),
                 "port": cfg.get("port", 993),
                 "folders": cfg.get("folders", ["INBOX"]),
+                "cloud": self.require_login,
             })
         else:
             self._json({"error": "not found"}, 404)
 
     def do_POST(self):
         path = urlparse(self.path).path
+
+        if path == "/api/login":
+            data = self._body_json()
+            left = self._login_blocked()
+            if left <= 0:
+                self._json({"ok": False, "error": "尝试次数过多，请 10 分钟后再试"}, 429)
+                return
+            pwd = data.get("password") or ""
+            if pwd and hmac.compare_digest(pwd, ACCESS_PASS):
+                with _login_lock:
+                    _login_fails.pop(self._client_ip(), None)
+                self._set_session(make_session(), SESSION_HOURS * 3600)
+                self._json({"ok": True})
+            else:
+                self._note_fail()
+                self._json({"ok": False, "error": "口令不正确（还可试 %d 次）" % max(0, left - 1)}, 401)
+            return
+
+        if path == "/api/logout":
+            self._set_session("", 0)
+            self._json({"ok": True})
+            return
+
+        if not self._authed():
+            self._json({"ok": False, "error": "未登录或登录已过期", "needLogin": True}, 401)
+            return
+
         data = self._body_json()
 
         if path == "/api/config":
@@ -1013,8 +1235,10 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="muted foot">
-    只在 127.0.0.1 本地运行 · 邮件只读，不会标记已读 ·
+    <span id="footNote">只在 127.0.0.1 本地运行</span> · 邮件只读，不会标记已读 ·
     <a href="javascript:void(0)" onclick="openSetup()">邮箱设置</a>
+    <span id="logoutWrap"> · <a href="javascript:void(0)" id="logoutLink" class="hidden"
+      onclick="logout()">退出登录</a></span>
   </div>
 </div>
 <div class="toast" id="toast"></div>
@@ -1033,6 +1257,7 @@ async function api(path, body){
   const opt = body ? {method:'POST', headers:{'Content-Type':'application/json'},
     body:JSON.stringify(body)} : {};
   const r = await fetch(path, opt);
+  if (r.status === 401){ location.href = '/login'; return {ok:false}; }
   return await r.json();
 }
 
@@ -1043,6 +1268,12 @@ function setDot(state, text){
 async function loadStatus(){
   const s = await api('/api/status');
   cfgReady = s.configured;
+  if (s.cloud){
+    const a = $('logoutLink');
+    if (a){ a.classList.remove('hidden'); a.textContent = '退出登录'; }
+    const n = $('footNote');
+    if (n) n.textContent = '云端运行 · 访问需口令';
+  }
   if (s.configured){
     setDot('on', s.user);
     $('cfgUser').value = s.user; $('cfgHost').value = s.host;
@@ -1052,6 +1283,11 @@ async function loadStatus(){
     setDot('off', '未配置');
     openSetup();
   }
+}
+
+async function logout(){
+  await fetch('/api/logout', {method:'POST'});
+  location.href = '/login';
 }
 
 function openSetup(){ $('setup').classList.remove('hidden'); if (!cfgReady) $('cfgUser').focus(); }
@@ -1298,7 +1534,9 @@ def selftest():
 
 def main():
     ap = argparse.ArgumentParser(description="邮箱验证码查询台")
-    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--port", type=int, default=int(os.environ.get("OTP_PORT") or 8765))
+    ap.add_argument("--host", default=os.environ.get("OTP_HOST") or "127.0.0.1",
+                    help="监听地址：本机 127.0.0.1；云端 0.0.0.0")
     ap.add_argument("--name", help="命令行模式：直接查询该姓名的验证码")
     ap.add_argument("--minutes", type=int, default=30, help="查询最近多少分钟（默认 30）")
     ap.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
@@ -1310,16 +1548,31 @@ def main():
     if args.name:
         sys.exit(run_cli(args.name, args.minutes))
 
+    local_only = args.host in ("127.0.0.1", "localhost", "::1")
+    Handler.require_login = bool(ACCESS_PASS) and not local_only
+
+    # 安全闸：对外监听却没设口令，直接拒绝启动
+    if not local_only and not ACCESS_PASS:
+        print("!" * 52)
+        print("  拒绝启动：监听 %s（对外）但没有设置访问口令。" % args.host)
+        print("  这个页面能查出公司邮箱里的验证码，绝不能无口令对外。")
+        print("  请设置环境变量 OTP_PASS 后重新启动，例如：")
+        print("      OTP_PASS='你的口令' python3 app.py --host 0.0.0.0 --port 8765")
+        print("!" * 52)
+        sys.exit(1)
+
     cfg = load_config()
     Handler.cfg = cfg
     if cfg:
         Handler.reader = MailReader(cfg)
+    else:
+        print("提示：邮箱还没配置，打开网页后会自动弹出设置窗。")
 
     port = args.port
     httpd = None
     for i in range(20):
         try:
-            httpd = ThreadingHTTPServer(("127.0.0.1", port + i), Handler)
+            httpd = ThreadingHTTPServer((args.host, port + i), Handler)
             port = port + i
             break
         except OSError:
@@ -1328,13 +1581,19 @@ def main():
         print("端口都被占用，用 --port 换一个")
         sys.exit(1)
 
-    url = "http://127.0.0.1:%d/" % port
-    print("=" * 46)
+    shown = "127.0.0.1" if local_only else args.host
+    url = "http://%s:%d/" % (shown, port)
+    print("=" * 52)
     print("  验证码查询台已启动")
+    print("  监听：%s:%d" % (args.host, port))
+    if Handler.require_login:
+        print("  访问口令：已启用（未登录会跳到登录页）")
+    else:
+        print("  访问口令：未启用（仅本机模式）")
     print("  %s" % url)
     print("  关闭：Ctrl+C")
-    print("=" * 46)
-    if not args.no_browser:
+    print("=" * 52)
+    if not args.no_browser and local_only:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     try:
         httpd.serve_forever()

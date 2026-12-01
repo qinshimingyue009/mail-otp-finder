@@ -1,0 +1,31 @@
+[Unit]
+Description=Mail OTP Finder (验证码查询台)
+After=network.target
+
+[Service]
+Type=simple
+# 改成你的实际目录
+WorkingDirectory=/www/wwwroot/otp.stodf.com
+# 改成宝塔 Python 项目管理器装出来的解释器路径
+# 用 `ls /www/server/python_manager/versions/` 查看有哪些版本
+ExecStart=/www/server/python_manager/versions/3.9.0/bin/python3 app.py --host 127.0.0.1 --port 8765 --no-browser
+Restart=always
+RestartSec=3
+User=www
+Group=www
+
+# 口令从 otp.env 读取（app.py 会自动加载同目录的 otp.env）
+# 这里不写口令，避免出现在 systemctl show / ps 里
+
+# 日志走 journald，用 journalctl -u otp-finder -f 查看
+StandardOutput=journal
+StandardError=journal
+
+# 收紧权限
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
